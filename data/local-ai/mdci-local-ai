@@ -574,12 +574,13 @@ cmd_install() {
 		esac
 	done
 	cmd_refresh
+	ci_failed=
 	for ci_i in $ci_items ; do
 		case "$ci_i" in
 			eng:*)
 				ci_p="${ci_i#eng:}"
 				if [ -n "$(installed_ids "$ci_p")" ] ; then
-					svc_start "$ci_p" || warn "install:$ci_p: service did not start (exit $?)"
+					svc_start "$ci_p" || { warn "install:$ci_p: service did not start (exit $?)" ; ci_failed="$ci_failed $ci_p" ; }
 				else
 					warn "install:$ci_p: no model installed yet, service not started"
 				fi
@@ -587,6 +588,7 @@ cmd_install() {
 		esac
 	done
 	cmd_refresh
+	[ -z "$ci_failed" ] || die "install: service did not start:$ci_failed"
 }
 
 cmd_uninstall() {
@@ -936,7 +938,8 @@ cmd_serve() {
 			has_flag llama-server "--slot-save-path" && sv_args="$sv_args --slot-save-path $LAI_DATA/cache"
 			sv_first=$(installed_ids chat | head -n 1)
 			[ -n "$sv_first" ] || { warn "serve:chat: no chat model installed" ; exit 78 ; }
-			if has_flag llama-server "--models-preset" ; then
+			# the router spawns each model as a child through procfs, which FreeBSD has only where it is mounted
+			if has_flag llama-server "--models-preset" && { [ "$LAI_OS" != FreeBSD ] || [ -r /proc/curproc/file ] ; } ; then
 				sv_model="--models-preset $LAI_DATA/models.ini"
 			else
 				sv_def=$(mf_default chat "$LAI_PROFILE")

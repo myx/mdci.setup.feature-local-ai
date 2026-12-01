@@ -35,11 +35,11 @@ Set the profile with `MDCI_LOCAL_AI_PROFILE`. The default model of each profile 
 
 | profile | machine | default | other rows in `models.tsv` |
 |---|---|---|---|
-| `shared-cpu` | normal CPU, constrained or shared RAM | `qwen3.5-4b-q8_0` (4.2 GB) | none |
+| `shared-cpu` | normal CPU, constrained or shared RAM | `qwen3.5-4b-q4_k_m` (2.6 GB) | `qwen3.5-4b-q8_0` (4.2 GB, install needs about 4.9 GB of RAM) |
 | `big-cpu` | dedicated or bigger CPU, more RAM | `qwen3.5-9b-q8_0` (8.9 GB) | none |
 | `gpu` | the GPU machine (`setup.machine-mgpu`) | `qwen3.8-27b-q8_0` (27.1 GB) | none |
 
-Each chat model in `models.tsv` is the default of one profile.
+Each profile has one default chat model.
 
 An install is refused when the host RAM is below the model size plus about 17 percent. `--force` overrides.
 
@@ -98,7 +98,7 @@ Loopback only. Nothing here listens on a non-loopback address; the address varia
 
 - Unix sockets: not offered. `llama-server` and `whisper-server` are used on loopback TCP only. A wrapper that needs a socket puts its own proxy in front.
 - No credentials are used or stored. The loopback bind is the protection; anything beyond loopback is a decision for the project that takes the feature.
-- Chat serves every installed chat model from one endpoint (llama.cpp router mode, `--models-preset /var/db/mdci-local-ai/models.ini`) where the installed `llama-server` has it, else the profile default model alone.
+- Chat serves every installed chat model from one endpoint (llama.cpp router mode, `--models-preset /var/db/mdci-local-ai/models.ini`) where the installed `llama-server` has it and can spawn its children (not FreeBSD unless procfs is mounted), else the profile default model alone.
 
 ### The model list
 

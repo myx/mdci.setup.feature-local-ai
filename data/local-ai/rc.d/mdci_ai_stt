@@ -14,7 +14,7 @@ mdci_ai_stt_user="${mdci_ai_stt_user:-"mdci-ai"}"
 
 load_rc_config $name
 
-pidfile="/var/run/${name}.pid"
+pidfile="/var/db/mdci-local-ai/run/${name}.pid"
 command="/usr/sbin/daemon"
 command_args="-P ${pidfile} -R 10 -f -S -T ${name} -u ${mdci_ai_stt_user} /usr/local/sbin/mdci-local-ai serve stt"
 
