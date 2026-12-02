@@ -15,8 +15,9 @@ mdci_ai_stt_user="${mdci_ai_stt_user:-"mdci-ai"}"
 load_rc_config $name
 
 pidfile="/var/db/mdci-local-ai/run/${name}.pid"
+# the service runs as ${name}_user through rc.subr: daemon -u with -R drops privileges in the supervisor and cannot restart its child
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -R 10 -f -S -T ${name} -u ${mdci_ai_stt_user} /usr/local/sbin/mdci-local-ai serve stt"
+command_args="-P ${pidfile} -R 10 -f -S -T ${name} /usr/local/sbin/mdci-local-ai serve stt"
 
 required_files="/var/db/mdci-local-ai/local-ai.conf"
 

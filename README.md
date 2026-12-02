@@ -1,6 +1,6 @@
 # mdci.setup.feature-local-ai
 
-Optional local AI on a machine: speech-to-text (whisper.cpp) and chat models (llama.cpp), served on loopback. Any project may take it. Each part is installed and removed on its own. A project that does not list a part gets none of it.
+Optional local AI on a machine: speech-to-text (whisper.cpp) and chat models (ollama), served on loopback. Any project may take it. Each part is installed and removed on its own. A project that does not list a part gets none of it.
 
 Maintainer notes: `MAGIC.md`. How the packages compose: `../MAGIC.md`.
 
@@ -16,18 +16,18 @@ Maintainer notes: `MAGIC.md`. How the packages compose: `../MAGIC.md`.
 | part | installs | size |
 |---|---|---|
 | `stt` | package `whisper.cpp`, the service `mdci_ai_stt`, the model `stt-whisper-large-v3-turbo-q5_0` | 547 MB model |
-| `chat-engine` | package `llama-cpp` (FreeBSD) or `llama.cpp` (Homebrew), the service `mdci_ai_chat`, no model | package only |
+| `chat-engine` | package `ollama` (FreeBSD and Homebrew), the service `mdci_ai_chat`, no model | package only |
 | `chat` | `chat-engine` plus the default chat model of the configured profile | see below |
 | `<model-id>` | one model file, nothing else | see `models.tsv` |
 
-Packages (checked against FreshPorts and Homebrew on 2026-10-26):
+Packages (the whisper.cpp row was checked against FreshPorts and Homebrew on 2026-10-26; the ollama name is the one installed on the MDV rig on 2026-12-02, not read from FreshPorts or Homebrew):
 
 | engine | FreeBSD | macOS |
 |---|---|---|
-| llama.cpp (`llama-server`) | `pkg install llama-cpp` (port `misc/llama-cpp`) | `brew install llama.cpp` |
+| ollama (`ollama serve`, `ollama create`) | `pkg install ollama` | `brew install ollama` |
 | whisper.cpp (`whisper-server`, `whisper-cli`) | `pkg install whisper.cpp` (port `audio/whisper.cpp`) | `brew install whisper.cpp` |
 
-The FreeBSD `misc/ggml` library the two ports share is built with Vulkan on by default. A machine with no GPU runs the CPU path and works; only a build from ports with `VULKAN=OFF` in `misc/ggml` drops the Vulkan libraries.
+The FreeBSD `misc/ggml` library the whisper.cpp port uses is built with Vulkan on by default. A machine with no GPU runs the CPU path and works; only a build from ports with `VULKAN=OFF` in `misc/ggml` drops the Vulkan libraries.
 
 ### Chat models and the three machine profiles
 
@@ -39,14 +39,14 @@ Set the profile with `MDCI_LOCAL_AI_PROFILE`. The default model of each profile 
 | `big-cpu` | dedicated or bigger CPU, more RAM | `qwen3.5-9b-q8_0` (8.9 GB) | none |
 | `gpu` | the GPU machine (`setup.machine-mgpu`) | `qwen3.8-27b-q8_0` (27.1 GB) | none |
 
-Each profile has one default chat model.
+Each profile has one default chat model. The context of a chat model is 8192 tokens on `shared-cpu`, 16384 on `big-cpu` and 32768 on `gpu`; `LAI_CHAT_CTX` in `local-ai.conf` (a number of tokens, empty for the profile default) overrides it.
 
 An install is refused when the host RAM is below the model size plus about 17 percent. `--force` overrides.
 
 ## Data and checksums
 
 - Everything is in `/var/db/mdci-local-ai/`, a fixed path. It is never a home folder. To put it on another disk, mount a dataset or link the folder.
-- `models/` chat models, `stt/` speech models, `state/` one `<id>.ok` per verified model, `cache/` the prompt cache, `run/` scratch, `local-ai.conf`, `manifest.tsv`, `models.ini`, `models.json`.
+- `models/` chat model files, `stt/` speech models, `state/` one `<id>.ok` per verified model, `ollama/` the model store of the chat engine and one `Modelfile.<id>` per chat model, `cache/` the home and working folder of the services, `run/` scratch, `local-ai.conf`, `manifest.tsv`, `models.ini`, `models.json`.
 - Every model is downloaded over https to `<file>.part`, resumed after an interruption, checked against the SHA-256 in `data/local-ai/models.tsv`, and only then renamed. A mismatch deletes the file and fails the install.
 - `mdci-local-ai check --verify` hashes every installed model again.
 
@@ -83,7 +83,7 @@ On the host, `/usr/local/sbin/mdci-local-ai`:
 | `check [--run] [--verify]` | what is installed, the sizes, whether each part runs; `--run` makes a real request, `--verify` rehashes. Exit 1 when an installed part does not run |
 | `start`, `stop`, `restart`, `status [stt\|chat]` | FreeBSD services; on macOS run `serve` yourself |
 | `serve stt\|chat` | the server in the foreground; the rc scripts run this |
-| `refresh` | rewrite `models.json` and `models.ini` |
+| `refresh` | rewrite `models.json` and `models.ini`, and make the ollama model of every installed chat model that has none (the chat service must answer) |
 
 Services on FreeBSD: `service mdci_ai_chat|mdci_ai_stt start|stop|status`, enabled with `sysrc` when the part is installed, run as `mdci-ai`.
 
@@ -93,12 +93,13 @@ Loopback only. Nothing here listens on a non-loopback address; the address varia
 
 | part | endpoint | API |
 |---|---|---|
-| chat | `http://127.0.0.1:8181/v1` | OpenAI-compatible: `POST /v1/chat/completions`, `GET /v1/models`; `GET /health` is the liveness probe. The request `model` is a model id from `models.json` |
+| chat | `http://127.0.0.1:8181/v1` | OpenAI-compatible: `POST /v1/chat/completions`, `GET /v1/models`; `GET /api/version` on the same address is the liveness probe. The request `model` is a model id from `models.json` |
 | stt | `http://127.0.0.1:8182/inference` | whisper-server: `POST` multipart with `file` (a WAV, 16 kHz mono is the safe form) and `response_format=json`; the reply has `text` |
 
-- Unix sockets: not offered. `llama-server` and `whisper-server` are used on loopback TCP only. A wrapper that needs a socket puts its own proxy in front.
+- Unix sockets: not offered. `ollama` and `whisper-server` are used on loopback TCP only. A wrapper that needs a socket puts its own proxy in front.
 - No credentials are used or stored. The loopback bind is the protection; anything beyond loopback is a decision for the project that takes the feature.
-- Chat serves every installed chat model from one endpoint (llama.cpp router mode, `--models-preset /var/db/mdci-local-ai/models.ini`) where the installed `llama-server` has it and can spawn its children (not FreeBSD unless procfs is mounted), else the profile default model alone.
+- Chat serves every installed chat model from one endpoint: one ollama model per installed chat model, named by its model id, made from its file with the context above. `GET /v1/models` lists them; the id may carry ollama's `:latest` tag (not yet read on a host), and ollama accepts a request `model` without the tag.
+- The chat service keeps the loaded model for 24 hours, so a repeated prompt is served from its cache; one request at a time, and one model loaded at once on `shared-cpu` (two on `big-cpu` and `gpu`).
 
 ### The model list
 
@@ -110,7 +111,7 @@ One file at a fixed path: `/var/db/mdci-local-ai/models.json`, world readable, r
   "data": "/var/db/mdci-local-ai",
   "profile": "shared-cpu",
   "endpoints": {
-    "chat": {"url": "http://127.0.0.1:8181/v1", "health": "http://127.0.0.1:8181/health", "api": "openai", "state": "running"},
+    "chat": {"url": "http://127.0.0.1:8181/v1", "health": "http://127.0.0.1:8181/api/version", "api": "openai", "state": "running"},
     "stt": {"url": "http://127.0.0.1:8182/inference", "api": "whisper-server", "state": "absent"}
   },
   "models": [
@@ -125,6 +126,19 @@ One file at a fixed path: `/var/db/mdci-local-ai/models.json`, world readable, r
 - `models` holds only installed, checksum-verified files. `available` is what `models.tsv` offers and the host lacks.
 - `state` is `absent` (engine not installed), `stopped` or `running` as of the last rewrite. A caller that needs the live state asks `health`.
 - A read from outside the host: `ssh <host> cat /var/db/mdci-local-ai/models.json`.
+
+## Chat engine
+
+The chat engine is `ollama`, from 2026-12-02. Measured on the MDV rig (FreeBSD 15.1, 2 CPUs, 8 GB) with the same Qwen3.5-4B Q4_K_M model, 2026-12-02:
+
+| | prompt tokens read per second | tokens written per second |
+|---|---|---|
+| package `llama-cpp` (`llama-server`), 2 threads | 3.4 | 2.6 |
+| package `ollama` 0.34.3 | 31.5 | 11 to 16 |
+
+`ollama` also answered an OpenAI-wire tool call right in 23 s, and served a repeated 3,277-token prompt from its cache in 0.24 s.
+
+Not yet checked on a host: that the `local` harness lists the models under the ids above (ollama may add `:latest`), whether the chat models take twice their file size on disk (ollama keeps its own copy under `ollama/`), and the service start under `daemon` with the 60 second wait for the engine. A model is removed from ollama by `uninstall` while the chat service answers; with the service down the ollama model stays and `uninstall` says so.
 
 ## Reading a model sheet
 

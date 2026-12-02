@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # mdci-local-ai -- manage the local AI parts of a machine: install, uninstall,
-# check, serve. Parts: stt (whisper.cpp), chat-engine (llama.cpp), chat models.
+# check, serve. Parts: stt (whisper.cpp), chat-engine (ollama), chat models.
 # Data lives in one fixed folder, LAI_DATA, never in a home folder.
 
 set -u
@@ -11,6 +11,7 @@ LAI_STAGE="${MDCI_FILES_PATH:-/usr/local/mdci-files}/local-ai"
 LAI_USER=mdci-ai
 LAI_UID=583
 LAI_RCDIR=/usr/local/etc/rc.d
+LAI_FSTAB=/etc/fstab
 LAI_BIN=/usr/local/sbin/mdci-local-ai
 LAI_OS=$(uname -s)
 
@@ -36,7 +37,7 @@ conf_load() {
 	LAI_PROFILE=shared-cpu
 	LAI_CHAT_ADDR=127.0.0.1:8181
 	LAI_STT_ADDR=127.0.0.1:8182
-	LAI_CHAT_ARGS=
+	LAI_CHAT_CTX=
 	LAI_STT_ARGS=
 	LAI_STT_MODEL=
 	if [ -f "$LAI_DATA/local-ai.conf" ] ; then
@@ -62,11 +63,14 @@ conf_write() {
 	esac
 	addr_check "$LAI_CHAT_ADDR"
 	addr_check "$LAI_STT_ADDR"
+	case "$LAI_CHAT_CTX" in
+		*[!0123456789]*) die "LAI_CHAT_CTX must be empty or a number of tokens, not $LAI_CHAT_CTX" ;;
+	esac
 	cat > "$LAI_DATA/local-ai.conf.new" <<- EOF
 		LAI_PROFILE="$LAI_PROFILE"
 		LAI_CHAT_ADDR="$LAI_CHAT_ADDR"
 		LAI_STT_ADDR="$LAI_STT_ADDR"
-		LAI_CHAT_ARGS="$LAI_CHAT_ARGS"
+		LAI_CHAT_CTX="$LAI_CHAT_CTX"
 		LAI_STT_ARGS="$LAI_STT_ARGS"
 		LAI_STT_MODEL="$LAI_STT_MODEL"
 	EOF
@@ -161,9 +165,9 @@ installed_ids() {
 
 pkg_name() {
 	case "$LAI_OS:$1" in
-		FreeBSD:chat) echo llama-cpp ;;
+		FreeBSD:chat) echo ollama ;;
 		FreeBSD:stt) echo whisper.cpp ;;
-		Darwin:chat) echo llama.cpp ;;
+		Darwin:chat) echo ollama ;;
 		Darwin:stt) echo whisper.cpp ;;
 		*) die "no package known for $1 on $LAI_OS" ;;
 	esac
@@ -202,7 +206,7 @@ pkg_del() {
 
 engine_bin() {
 	case "$1" in
-		chat) echo llama-server ;;
+		chat) echo ollama ;;
 		stt) echo whisper-server ;;
 	esac
 }
@@ -230,7 +234,15 @@ svc_install() {
 
 svc_start() {
 	[ "$LAI_OS" = FreeBSD ] || return 0
-	service "$(svc_name "$1")" restart
+	service "$(svc_name "$1")" restart || return $?
+	[ "$1" = chat ] || return 0
+	# the models are made through the endpoint, so a start returns once it answers
+	ss_wait=0
+	until probe_chat ; do
+		[ "$ss_wait" -lt 60 ] || return 1
+		sleep 1
+		ss_wait=$(( ss_wait + 1 ))
+	done
 }
 
 svc_stop() {
@@ -257,13 +269,20 @@ svc_running() {
 
 cmd_setup() {
 	[ "$(id -u)" = 0 ] || die "setup: must be root"
-	mkdir -p "$LAI_DATA" "$LAI_DATA/models" "$LAI_DATA/stt" "$LAI_DATA/state" "$LAI_DATA/cache" "$LAI_DATA/run"
+	mkdir -p "$LAI_DATA" "$LAI_DATA/models" "$LAI_DATA/stt" "$LAI_DATA/state" "$LAI_DATA/cache" "$LAI_DATA/run" "$LAI_DATA/ollama"
 	chmod 755 "$LAI_DATA" "$LAI_DATA/models" "$LAI_DATA/stt" "$LAI_DATA/state"
 	if [ "$LAI_OS" = FreeBSD ] ; then
 		pw groupshow "$LAI_USER" >/dev/null 2>&1 || pw groupadd "$LAI_USER" -g "$LAI_UID"
 		pw usershow "$LAI_USER" >/dev/null 2>&1 || pw useradd "$LAI_USER" -u "$LAI_UID" -g "$LAI_USER" -d /nonexistent -s /usr/sbin/nologin -c "MDCI local AI service user"
-		chown "$LAI_USER:$LAI_USER" "$LAI_DATA/cache" "$LAI_DATA/run"
-		chmod 750 "$LAI_DATA/cache" "$LAI_DATA/run"
+		chown "$LAI_USER:$LAI_USER" "$LAI_DATA/cache" "$LAI_DATA/run" "$LAI_DATA/ollama"
+		chmod 750 "$LAI_DATA/cache" "$LAI_DATA/run" "$LAI_DATA/ollama"
+		# procfs is kept: ollama runs a runner per model, measured working with procfs mounted, and whether it needs procfs is not established
+		if [ ! -r /proc/curproc/file ] ; then
+			mount -t procfs proc /proc || die "setup: mounting procfs on /proc failed"
+		fi
+		if ! awk '$1 !~ /^#/ && $2 == "/proc" && $3 == "procfs" { found = 1 ; } END { exit (found ? 0 : 1) ; }' "$LAI_FSTAB" 2>/dev/null ; then
+			printf '%s\n' 'proc /proc procfs rw 0 0' >> "$LAI_FSTAB" || die "setup: adding procfs to $LAI_FSTAB failed"
+		fi
 	fi
 	if [ -f "$LAI_SRC/models.tsv" ] ; then
 		install -m 644 "$LAI_SRC/models.tsv" "$LAI_DATA/manifest.tsv"
@@ -279,7 +298,7 @@ cmd_setup() {
 
 probe_chat() {
 	conf_load
-	curl -fsS --max-time 3 -o /dev/null "http://$LAI_CHAT_ADDR/health" 2>/dev/null
+	curl -fsS --max-time 3 -o /dev/null "http://$LAI_CHAT_ADDR/api/version" 2>/dev/null
 }
 
 probe_stt() {
@@ -317,9 +336,49 @@ json_available() {
 	printf '\n'
 }
 
+# ollama_run <arguments>: the ollama client against the chat endpoint, as the service user where root runs it on FreeBSD, with its home, its working folder and its models in the data folder
+ollama_run() {
+	orn_bin=$(command -v ollama) || return 1
+	set -- env "HOME=$LAI_DATA/cache" "OLLAMA_MODELS=$LAI_DATA/ollama" "OLLAMA_HOST=$LAI_CHAT_ADDR" "$orn_bin" "$@"
+	if [ "$LAI_OS" = FreeBSD ] && [ "$(id -u)" = 0 ] ; then
+		orn_cmd="cd '$LAI_DATA/cache' && exec"
+		for orn_a in "$@" ; do orn_cmd="$orn_cmd '$orn_a'" ; done
+		su -m "$LAI_USER" -c "$orn_cmd"
+	else
+		( cd "$LAI_DATA/cache" && exec "$@" )
+	fi
+}
+
+# chat_sync: an ollama model named by its id for every installed chat model, made from its file with the context of the profile; the chat endpoint must be up.
+# A model is made again where ollama lost it or where its Modelfile differs (the context changed).
+chat_sync() {
+	cs_ctx="$LAI_CHAT_CTX"
+	if [ -z "$cs_ctx" ] ; then
+		case "$LAI_PROFILE" in
+			shared-cpu) cs_ctx=8192 ;;
+			big-cpu) cs_ctx=16384 ;;
+			gpu) cs_ctx=32768 ;;
+		esac
+	fi
+	cs_have=$(ollama_run list) || { warn "refresh: ollama list failed (exit $?)" ; return 1 ; }
+	cs_rc=0
+	for cs_id in $(installed_ids chat) ; do
+		cs_file="$LAI_DATA/ollama/Modelfile.$cs_id"
+		cs_want=$(printf 'FROM %s\nPARAMETER num_ctx %s' "$(model_path "$cs_id")" "$cs_ctx")
+		if printf '%s\n' "$cs_have" | awk -v id="$cs_id" '$1 == id || $1 == id ":latest" { found = 1 ; } END { exit (found ? 0 : 1) ; }' ; then
+			[ "$(cat "$cs_file" 2>/dev/null)" != "$cs_want" ] || continue
+		fi
+		printf '%s\n' "$cs_want" > "$cs_file" || { warn "refresh:$cs_id: cannot write $cs_file" ; cs_rc=1 ; continue ; }
+		ollama_run create "$cs_id" -f "$cs_file" >&2 || { warn "refresh:$cs_id: ollama create failed (exit $?)" ; cs_rc=1 ; }
+	done
+	return "$cs_rc"
+}
+
 cmd_refresh() {
 	[ -d "$LAI_DATA" ] || die "refresh: $LAI_DATA does not exist, run setup"
 	conf_load
+	rf_chat=$(part_state chat)
+	[ "$rf_chat" != running ] || chat_sync || :
 	rf_ini="$LAI_DATA/models.ini.new"
 	: > "$rf_ini"
 	for rf_id in $(installed_ids chat) ; do
@@ -334,7 +393,7 @@ cmd_refresh() {
 		printf '  "data": "%s",\n' "$LAI_DATA"
 		printf '  "profile": "%s",\n' "$LAI_PROFILE"
 		printf '  "endpoints": {\n'
-		printf '    "chat": {"url":"http://%s/v1","health":"http://%s/health","api":"openai","state":"%s"},\n' "$LAI_CHAT_ADDR" "$LAI_CHAT_ADDR" "$(part_state chat)"
+		printf '    "chat": {"url":"http://%s/v1","health":"http://%s/api/version","api":"openai","state":"%s"},\n' "$LAI_CHAT_ADDR" "$LAI_CHAT_ADDR" "$rf_chat"
 		printf '    "stt": {"url":"http://%s/inference","api":"whisper-server","state":"%s"}\n' "$LAI_STT_ADDR" "$(part_state stt)"
 		printf '  },\n'
 		printf '  "models": [\n'
@@ -600,7 +659,7 @@ cmd_uninstall() {
 			--purge) cu_purge=1 ;;
 			--dry-run|--parse) cu_dry=1 ;;
 			-*) die "uninstall: unknown option $cu_a" ;;
-			all) cu_tokens="$cu_tokens stt chat-engine all-chat-models" ;;
+			all) cu_tokens="$cu_tokens stt all-chat-models chat-engine" ;;
 			*) cu_tokens="$cu_tokens $cu_a" ;;
 		esac
 	done
@@ -610,7 +669,10 @@ cmd_uninstall() {
 		plan_uninstall $cu_tokens
 		return 0
 	fi
+	conf_load
 	for cu_t in $cu_tokens ; do
+		# the ollama models are removed through the running engine, so it goes after them
+		cu_engine=0
 		case "$cu_t" in
 			stt)
 				svc_remove stt
@@ -618,14 +680,14 @@ cmd_uninstall() {
 				cu_models=$(mf_ids stt)
 				;;
 			chat-engine)
-				svc_remove chat
-				if engine_present chat ; then pkg_del chat || warn "uninstall:chat-engine: package removal failed (exit $?)" ; fi
+				cu_engine=1
 				cu_models=
 				;;
-			chat|all-chat-models)
-				[ "$cu_t" = chat ] && { svc_remove chat ; if engine_present chat ; then pkg_del chat || warn "uninstall:chat: package removal failed (exit $?)" ; fi ; }
+			chat)
+				cu_engine=1
 				cu_models=$(mf_ids chat)
 				;;
+			all-chat-models) cu_models=$(mf_ids chat) ;;
 			*)
 				[ -n "$(mf_field "$cu_t" 2)" ] || die "uninstall: unknown part or model $cu_t"
 				cu_models="$cu_t"
@@ -634,10 +696,20 @@ cmd_uninstall() {
 		for cu_id in $cu_models ; do
 			cu_path=$(model_path "$cu_id")
 			if [ -f "$cu_path" ] || [ -f "$cu_path.part" ] || [ -f "$LAI_DATA/state/$cu_id.ok" ] ; then
+				if [ "$(mf_field "$cu_id" 2)" = chat ] ; then
+					case "$(part_state chat)" in
+						running) ollama_run rm "$cu_id" || warn "uninstall:$cu_id: ollama rm failed (exit $?), its ollama model may be left" ;;
+						stopped) warn "uninstall:$cu_id: ollama model $cu_id not removed, the chat endpoint is down; remove it with: ollama rm $cu_id" ;;
+					esac
+				fi
 				rm -f "$cu_path" "$cu_path.part" "$LAI_DATA/state/$cu_id.ok"
 				say "uninstall:$cu_id: removed"
 			fi
 		done
+		if [ "$cu_engine" = 1 ] ; then
+			svc_remove chat
+			if engine_present chat ; then pkg_del chat || warn "uninstall:$cu_t: package removal failed (exit $?)" ; fi
+		fi
 	done
 	if [ "$cu_purge" = 1 ] ; then
 		svc_remove chat
@@ -658,7 +730,7 @@ cmd_parts() {
 	cat <<- EOF
 		stt           whisper.cpp package, its service, and the default speech model
 		stt-engine    whisper.cpp package and its service (no model)
-		chat-engine   llama.cpp package and its service (no model)
+		chat-engine   ollama package and its service (no model)
 		chat          chat-engine plus the default chat model of the configured profile
 		<model-id>    one model file (see: list --available)
 		all           stt, chat-engine and every chat model (uninstall only)
@@ -911,43 +983,26 @@ cmd_transcribe() {
 # serve (run by the rc scripts, or by hand on a host with no rc)
 #
 
-has_flag() {
-	"$1" --help 2>&1 | grep -q -e "$2"
-}
-
 host_of() { hof="${1%:*}" ; hof="${hof#[}" ; echo "${hof%]}" ; }
 port_of() { echo "${1##*:}" ; }
 
 cmd_serve() {
 	conf_load
+	# the servers keep their caches in the data folder: the service user has no home, and rc.subr passes the HOME of root on
+	HOME="$LAI_DATA/cache" ; XDG_CACHE_HOME="$LAI_DATA/cache" ; export HOME XDG_CACHE_HOME
+	# rc.subr gives a service the base PATH alone, and the engines are packages in /usr/local/bin
+	PATH="$PATH:/usr/local/bin:/usr/local/sbin" ; export PATH
 	case "${1:-}" in
 		chat)
-			engine_present chat || { warn "serve:chat: llama-server not installed" ; exit 78 ; }
-			sv_n=$(host_cpus)
-			case "$LAI_PROFILE" in
-				shared-cpu)
-					sv_t=$(( sv_n / 2 )) ; [ "$sv_t" -ge 1 ] || sv_t=1 ; [ "$sv_t" -le 4 ] || sv_t=4
-					sv_args="-t $sv_t -c 8192 -np 1 -ngl 0" ;;
-				big-cpu)
-					sv_t=$(( sv_n - 1 )) ; [ "$sv_t" -ge 1 ] || sv_t=1
-					sv_args="-t $sv_t -c 16384 -np 2 -ngl 0" ;;
-				gpu)
-					sv_args="-t 4 -c 32768 -np 2 -ngl 99" ;;
-			esac
-			has_flag llama-server "--cache-reuse" && sv_args="$sv_args --cache-reuse 256"
-			has_flag llama-server "--slot-save-path" && sv_args="$sv_args --slot-save-path $LAI_DATA/cache"
-			sv_first=$(installed_ids chat | head -n 1)
-			[ -n "$sv_first" ] || { warn "serve:chat: no chat model installed" ; exit 78 ; }
-			# the router spawns each model as a child through procfs, which FreeBSD has only where it is mounted
-			if has_flag llama-server "--models-preset" && { [ "$LAI_OS" != FreeBSD ] || [ -r /proc/curproc/file ] ; } ; then
-				sv_model="--models-preset $LAI_DATA/models.ini"
-			else
-				sv_def=$(mf_default chat "$LAI_PROFILE")
-				if [ -n "$sv_def" ] && is_installed "$sv_def" ; then sv_first="$sv_def" ; fi
-				sv_model="-m $(model_path "$sv_first")"
-			fi
-			# shellcheck disable=SC2086
-			exec llama-server --host "$(host_of "$LAI_CHAT_ADDR")" --port "$(port_of "$LAI_CHAT_ADDR")" $sv_model $sv_args $LAI_CHAT_ARGS
+			engine_present chat || { warn "serve:chat: ollama not installed" ; exit 78 ; }
+			[ -n "$(installed_ids chat)" ] || { warn "serve:chat: no chat model installed" ; exit 78 ; }
+			# ollama starts its runners in the working folder, which the service user must be able to read
+			cd "$LAI_DATA/cache" || { warn "serve:chat: cannot enter $LAI_DATA/cache" ; exit 78 ; }
+			sv_loaded=2
+			[ "$LAI_PROFILE" != shared-cpu ] || sv_loaded=1
+			OLLAMA_MODELS="$LAI_DATA/ollama" ; OLLAMA_HOST="$LAI_CHAT_ADDR" ; OLLAMA_KEEP_ALIVE=24h ; OLLAMA_NUM_PARALLEL=1 ; OLLAMA_MAX_LOADED_MODELS="$sv_loaded"
+			export OLLAMA_MODELS OLLAMA_HOST OLLAMA_KEEP_ALIVE OLLAMA_NUM_PARALLEL OLLAMA_MAX_LOADED_MODELS
+			exec ollama serve
 			;;
 		stt)
 			engine_present stt || { warn "serve:stt: whisper-server not installed" ; exit 78 ; }
@@ -986,7 +1041,7 @@ cmd_help() {
 		  check [--run] [--verify] [--parse]  what is installed, sizes, whether each part runs; --parse prints key: value lines
 		  ask <model-id> [max-tokens]    the prompt on standard input to an installed chat model; prints the server answer (JSON)
 		  transcribe [wav-file]          a file to the speech endpoint (none: one second of silence); prints the server answer (JSON)
-		  refresh                        rewrite models.json and models.ini
+		  refresh                        rewrite models.json and models.ini; make the missing ollama models
 		  start|stop|restart|status [stt|chat]
 		  serve <stt|chat>               run a server in the foreground (used by the rc scripts)
 		  setup                          create folders, user and config (install does it)
